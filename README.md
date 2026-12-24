@@ -1,5 +1,7 @@
 # blood-net
 
+English | [简体中文](README.zh-CN.md)
+
 Networking and protocol layers for Blood: HTTP server/client, MCP (Model Context Protocol) codec, and an OpenAI-compatible LLM protocol layer — one package, exported by module.
 
 Protocol layers are pure and testable offline; no real API keys are needed or used in tests.
