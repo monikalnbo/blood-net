@@ -1,0 +1,737 @@
+/// blood_mcp — Model Context Protocol (MCP) protocol layer for Blood
+/// (pre-alpha 0.0.21): JSON-RPC 2.0 message construction/parsing plus
+/// the MCP `initialize`, `tools/list` and `tools/call` methods, with a
+/// local loopback dispatcher (`handle_message`) for testing.
+///
+/// Honest scope: this is the *protocol layer only*. There is no stdio,
+/// HTTP or SSE transport, no session management, and no resources /
+/// prompts / sampling support. You move the strings; this package
+/// builds and reads them. Zero dependencies: JSON handling is a small
+/// string-level extractor written for this package (see Limitations in
+/// the README) — it is not a general JSON parser. For full JSON, pair
+/// with a real JSON package and pass raw JSON fragments in/out, which
+/// is exactly what the `*_json` parameters below are for.
+namespace blood_net.mcp
+
+/// MCP protocol revision this package speaks by default.
+pub const PROTOCOL_VERSION: str = "2025-03-26"
+
+// JSON-RPC 2.0 reserved error codes.
+pub const PARSE_ERROR: i64 = -32700
+pub const INVALID_REQUEST: i64 = -32600
+pub const METHOD_NOT_FOUND: i64 = -32601
+pub const INVALID_PARAMS: i64 = -32602
+pub const INTERNAL_ERROR: i64 = -32603
+
+/// A parsed JSON-RPC message. Absent pieces are empty strings /
+/// `has_id == false`; `params_json`, `result_json` are raw JSON text.
+pub struct Message {
+    pub id: i64
+    pub has_id: bool
+    pub method: str
+    pub params_json: str
+    pub result_json: str
+    pub error_code: i64
+    pub error_message: str
+    pub is_error: bool
+}
+
+/// One tool as advertised by `tools/list`. `input_schema_json` is a raw
+/// JSON Schema object; build one with `tool_schema` or write your own.
+pub struct Tool {
+    pub name: str
+    pub description: str
+    pub input_schema_json: str
+}
+
+/// One property of a tool's input schema (see `tool_schema`).
+pub struct Param {
+    pub name: str
+    pub type_name: str
+    pub description: str
+    pub required: bool
+}
+
+/// A parsed `tools/call` request.
+pub struct Call {
+    pub id: i64
+    pub name: str
+    pub arguments_json: str
+}
+
+/// A parsed `tools/call` result: first text content block, if any.
+pub struct CallResult {
+    pub text: str
+    pub is_error: bool
+    pub raw_json: str
+}
+
+// ---------------------------------------------------------------------------
+// JSON string escaping + minimal extraction (zero-dependency, string level)
+// ---------------------------------------------------------------------------
+
+/// `s` as a quoted, escaped JSON string. Multi-byte UTF-8 passes
+/// through untouched (escapes only occur at ASCII bytes).
+pub fn quote_json(s: str) -> str {
+    let out = "\""
+    let seg: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let esc = escape_of(s.byte(i))
+        if esc.len() > 0 {
+            if i > seg { out.push(s[seg..i].clone()) }
+            out.push(esc)
+            seg = i + 1
+        }
+        i += 1
+    }
+    if s.len() > seg { out.push(s[seg..s.len()].clone()) }
+    out.push("\"")
+    out
+}
+
+priv fn escape_of(b: u8) -> str {
+    if b == '"' {
+        "\\\""
+    } else if b == '\\' {
+        "\\\\"
+    } else if b == '\n' {
+        "\\n"
+    } else if b == '\r' {
+        "\\r"
+    } else if b == '\t' {
+        "\\t"
+    } else if b == 0x08 {
+        "\\b"
+    } else if b == 0x0c {
+        "\\f"
+    } else if b < 0x20 {
+        "\\u00${hex_digit((b >> 4).to_u64())}${hex_digit((b & 0x0f).to_u64())}"
+    } else {
+        ""
+    }
+}
+
+priv fn hex_digit(n: u64) -> str {
+    match n {
+        0 => "0"
+        1 => "1"
+        2 => "2"
+        3 => "3"
+        4 => "4"
+        5 => "5"
+        6 => "6"
+        7 => "7"
+        8 => "8"
+        9 => "9"
+        10 => "a"
+        11 => "b"
+        12 => "c"
+        13 => "d"
+        14 => "e"
+        _ => "f"
+    }
+}
+
+priv fn is_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == '\n' || b == '\r' }
+
+priv fn skip_ws(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() && is_ws(s.byte(i)) { i += 1 }
+    i
+}
+
+/// Byte offset of the value for `"key"`, searching from the start.
+/// String-level: the first `"key":` occurrence wins, so a key spelled
+/// inside an earlier string value could shadow the real one. Fine for
+/// the well-formed messages this package builds and MCP peers send;
+/// not a substitute for a JSON parser on adversarial input.
+priv fn value_start(json: str, key: str) -> Option<u64> {
+    let needle = "\"${key}\""
+    let from: u64 = 0
+    while from < json.len() {
+        let at = try { json.find_from(needle, from)? } catch { std.NotFound {} => return .None }
+        let colon = skip_ws(json, at + needle.len())
+        if colon < json.len() && json.byte(colon) == ':' {
+            return .Some(skip_ws(json, colon + 1))
+        }
+        from = at + 1
+    }
+    .None
+}
+
+/// Decode the JSON string starting at `pos` (which must be `"`).
+/// Returns the decoded text and the offset just past the closing quote.
+priv fn parse_string_at(s: str, pos: u64) -> Option<(str, u64)> {
+    if pos >= s.len() || s.byte(pos) != '"' { return .None }
+    let bytes: Vec<u8> = []
+    let i = pos + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            let text = try { std.text.from_utf8(bytes)? } catch { std.Malformed { .. } => return .None }
+            return .Some((text, i + 1))
+        }
+        if b == '\\' {
+            if i + 1 >= s.len() { return .None }
+            let e = s.byte(i + 1)
+            if e == '"' { bytes.push('"'); i += 2 }
+            else if e == '\\' { bytes.push('\\'); i += 2 }
+            else if e == '/' { bytes.push('/'); i += 2 }
+            else if e == 'b' { bytes.push(0x08); i += 2 }
+            else if e == 'f' { bytes.push(0x0c); i += 2 }
+            else if e == 'n' { bytes.push('\n'); i += 2 }
+            else if e == 'r' { bytes.push('\r'); i += 2 }
+            else if e == 't' { bytes.push('\t'); i += 2 }
+            else if e == 'u' {
+                let cp = hex4(s, i + 2) ?? return .None
+                i += 6
+                let full = cp
+                if cp >= 0xd800 && cp <= 0xdbff {
+                    // High surrogate: expect a following \uXXXX low half.
+                    if i + 6 <= s.len() && s.byte(i) == '\\' && s.byte(i + 1) == 'u' {
+                        let lo = hex4(s, i + 2) ?? return .None
+                        if lo < 0xdc00 || lo > 0xdfff { return .None }
+                        full = 0x10000 + (cp - 0xd800) * 0x400 + (lo - 0xdc00)
+                        i += 6
+                    } else {
+                        return .None
+                    }
+                }
+                push_utf8(mut bytes, full)
+            } else {
+                return .None
+            }
+        } else {
+            bytes.push(b)
+            i += 1
+        }
+    }
+    .None
+}
+
+priv fn hex4(s: str, pos: u64) -> Option<u64> {
+    if pos + 4 > s.len() { return .None }
+    let value: u64 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let b = s.byte(pos + i)
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10).to_u64()
+        } else {
+            return .None
+        }
+        value = value * 16 + digit
+        i += 1
+    }
+    .Some(value)
+}
+
+priv fn push_utf8(mut bytes: Vec<u8>, cp: u64) {
+    if cp < 0x80 {
+        bytes.push(cp.to_u8())
+    } else if cp < 0x800 {
+        bytes.push((0xc0 | (cp >> 6)).to_u8())
+        bytes.push((0x80 | (cp & 0x3f)).to_u8())
+    } else if cp < 0x10000 {
+        bytes.push((0xe0 | (cp >> 12)).to_u8())
+        bytes.push((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        bytes.push((0x80 | (cp & 0x3f)).to_u8())
+    } else {
+        bytes.push((0xf0 | (cp >> 18)).to_u8())
+        bytes.push((0x80 | ((cp >> 12) & 0x3f)).to_u8())
+        bytes.push((0x80 | ((cp >> 6) & 0x3f)).to_u8())
+        bytes.push((0x80 | (cp & 0x3f)).to_u8())
+    }
+}
+
+/// Raw JSON text of the value starting at `pos`: a balanced object /
+/// array (string-aware), a quoted string, or a bare token
+/// (number / true / false / null).
+priv fn raw_value_at(s: str, pos: u64) -> Option<str> {
+    if pos >= s.len() { return .None }
+    let b = s.byte(pos)
+    if b == '"' {
+        let parsed = parse_string_at(s, pos) ?? return .None
+        return .Some(s[pos..parsed.1].clone())
+    }
+    if b == '{' || b == '[' {
+        let depth: i64 = 0
+        let i = pos
+        while i < s.len() {
+            let c = s.byte(i)
+            if c == '"' {
+                let parsed = parse_string_at(s, i) ?? return .None
+                i = parsed.1
+            } else {
+                if c == '{' || c == '[' { depth += 1 }
+                if c == '}' || c == ']' {
+                    depth -= 1
+                    if depth == 0 { return .Some(s[pos..i + 1].clone()) }
+                }
+                i += 1
+            }
+        }
+        return .None
+    }
+    let i = pos
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == ',' || c == '}' || c == ']' || is_ws(c) { break }
+        i += 1
+    }
+    if i == pos { .None } else { .Some(s[pos..i].clone()) }
+}
+
+/// Raw JSON of `key`'s value, or `.None` if the key is absent.
+pub fn extract_raw(json: str, key: str) -> Option<str> {
+    let pos = value_start(json, key) ?? return .None
+    raw_value_at(json, pos)
+}
+
+/// Decoded string value of `key`, or `.None` if absent / not a string.
+pub fn extract_string(json: str, key: str) -> Option<str> {
+    let pos = value_start(json, key) ?? return .None
+    let parsed = parse_string_at(json, pos) ?? return .None
+    .Some(parsed.0)
+}
+
+/// Integer value of `key`, or `.None` if absent / not an integer.
+pub fn extract_int(json: str, key: str) -> Option<i64> {
+    let raw = extract_raw(json, key) ?? return .None
+    let n = try { std.num.parse_i64(raw)? } catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow {} => return .None
+    }
+    .Some(n)
+}
+
+/// Floating-point value of `key` (integers count), or `.None`.
+pub fn extract_f64(json: str, key: str) -> Option<f64> {
+    let raw = extract_raw(json, key) ?? return .None
+    let n = try { std.num.parse_f64(raw)? } catch { std.Malformed { .. } => return .None }
+    .Some(n)
+}
+
+/// Boolean value of `key`, or `.None` if absent / not a boolean.
+pub fn extract_bool(json: str, key: str) -> Option<bool> {
+    let raw = extract_raw(json, key) ?? return .None
+    if raw == "true" { .Some(true) } else if raw == "false" { .Some(false) } else { .None }
+}
+
+/// Top-level elements of a raw JSON array, each as raw JSON text.
+/// A non-array input yields an empty list.
+pub fn array_elements(array_json: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = skip_ws(array_json, 0)
+    if i >= array_json.len() || array_json.byte(i) != '[' { return out }
+    i += 1
+    while i < array_json.len() {
+        i = skip_ws(array_json, i)
+        if i >= array_json.len() || array_json.byte(i) == ']' { break }
+        if array_json.byte(i) == ',' {
+            i += 1
+        } else {
+            let raw = raw_value_at(array_json, i)
+            if raw.is_none() { break }
+            let item = raw ?? ""
+            out.push(item.clone())
+            i += item.len()
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// JSON-RPC 2.0 construction
+// ---------------------------------------------------------------------------
+
+priv fn params_or_empty(params_json: str) -> str {
+    if params_json.trim().is_empty() { "{}" } else { params_json.clone() }
+}
+
+/// `{"jsonrpc":"2.0","id":N,"method":...,"params":<raw>}`.
+/// Empty `params_json` becomes `{}`.
+pub fn request(id: i64, method: str, params_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":${quote_json(method)},\"params\":${params_or_empty(params_json)}}"
+}
+
+/// A notification: like `request` but with no `id` (no reply expected).
+pub fn notification(method: str, params_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":${quote_json(method)},\"params\":${params_or_empty(params_json)}}"
+}
+
+/// Success response carrying raw `result_json` (empty becomes `null`).
+pub fn success_response(id: i64, result_json: str) -> str {
+    let result = if result_json.trim().is_empty() { "null" } else { result_json.clone() }
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${result}}"
+}
+
+/// Error response with a numeric `code` (see the `*_ERROR` constants).
+pub fn error_response(id: i64, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${code},\"message\":${quote_json(message)}}}"
+}
+
+/// Error response with `"id":null`, for input too broken to read an id
+/// from (JSON-RPC requires this shape for parse errors).
+pub fn error_response_null_id(code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":${code},\"message\":${quote_json(message)}}}"
+}
+
+/// Parse one JSON-RPC message. `.None` unless it carries
+/// `"jsonrpc":"2.0"` and at least a method, result or error.
+/// Note: string ids are not supported (numeric ids only, see README).
+pub fn parse_message(raw: str) -> Option<Message> {
+    if (extract_string(raw, "jsonrpc") ?? "") != "2.0" { return .None }
+    let method = extract_string(raw, "method") ?? ""
+    let result_json = extract_raw(raw, "result") ?? ""
+    let error_json = extract_raw(raw, "error") ?? ""
+    if method.is_empty() && result_json.is_empty() && error_json.is_empty() { return .None }
+    let id = extract_int(raw, "id")
+    .Some(Message {
+        id: id ?? 0,
+        has_id: id.is_some(),
+        method,
+        params_json: extract_raw(raw, "params") ?? "",
+        result_json,
+        error_code: if error_json.is_empty() { 0 } else { extract_int(error_json, "code") ?? 0 },
+        error_message: if error_json.is_empty() { "" } else { extract_string(error_json, "message") ?? "" },
+        is_error: !error_json.is_empty(),
+    })
+}
+
+/// `"request"`, `"notification"`, `"response"` or `"error"`.
+pub fn Message.kind(msg: Message) -> str {
+    if msg.is_error {
+        "error"
+    } else if !msg.method.is_empty() {
+        if msg.has_id { "request" } else { "notification" }
+    } else {
+        "response"
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MCP methods: initialize / tools/list / tools/call
+// ---------------------------------------------------------------------------
+
+/// Client -> server handshake request.
+pub fn initialize_request(id: i64, client_name: str, client_version: str) -> str {
+    let params = "{\"protocolVersion\":${quote_json(PROTOCOL_VERSION)},\"capabilities\":{},\"clientInfo\":{\"name\":${quote_json(client_name)},\"version\":${quote_json(client_version)}}}"
+    request(id, "initialize", params)
+}
+
+/// The `result` object of an initialize response.
+pub fn initialize_result(server_name: str, server_version: str) -> str {
+    "{\"protocolVersion\":${quote_json(PROTOCOL_VERSION)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":${quote_json(server_name)},\"version\":${quote_json(server_version)}}}"
+}
+
+pub fn initialize_response(id: i64, server_name: str, server_version: str) -> str {
+    success_response(id, initialize_result(server_name, server_version))
+}
+
+/// Client -> server: handshake complete, normal traffic may begin.
+pub fn initialized_notification() -> str {
+    notification("notifications/initialized", "")
+}
+
+pub fn tools_list_request(id: i64) -> str {
+    request(id, "tools/list", "")
+}
+
+/// Build a JSON Schema object for tool inputs from typed params:
+/// `{"type":"object","properties":{...},"required":[...]}`.
+pub fn tool_schema(params: Vec<Param>) -> str {
+    let props = ""
+    let required = ""
+    let i: u64 = 0
+    while i < params.len() {
+        if i > 0 { props.push(",") }
+        props.push("${quote_json(params[i].name)}:{\"type\":${quote_json(params[i].type_name)},\"description\":${quote_json(params[i].description)}}")
+        if params[i].required {
+            if !required.is_empty() { required.push(",") }
+            required.push(quote_json(params[i].name))
+        }
+        i += 1
+    }
+    "{\"type\":\"object\",\"properties\":{${props}},\"required\":[${required}]}"
+}
+
+/// The `result` object of a tools/list response.
+pub fn tools_list_result(tools: Vec<Tool>) -> str {
+    let items = ""
+    let i: u64 = 0
+    while i < tools.len() {
+        if i > 0 { items.push(",") }
+        let schema = if tools[i].input_schema_json.trim().is_empty() {
+            "{\"type\":\"object\",\"properties\":{}}"
+        } else {
+            tools[i].input_schema_json.clone()
+        }
+        items.push("{\"name\":${quote_json(tools[i].name)},\"description\":${quote_json(tools[i].description)},\"inputSchema\":${schema}}")
+        i += 1
+    }
+    "{\"tools\":[${items}]}"
+}
+
+pub fn tools_list_response(id: i64, tools: Vec<Tool>) -> str {
+    success_response(id, tools_list_result(tools))
+}
+
+/// Tools advertised by a tools/list response (or a bare result object).
+pub fn parse_tools_list(raw: str) -> Vec<Tool> {
+    let scope = extract_raw(raw, "result") ?? raw.clone()
+    let tools_json = extract_raw(scope, "tools") ?? "[]"
+    let out: Vec<Tool> = []
+    for item in array_elements(tools_json) {
+        out.push(Tool {
+            name: extract_string(item, "name") ?? "",
+            description: extract_string(item, "description") ?? "",
+            input_schema_json: extract_raw(item, "inputSchema") ?? "",
+        })
+    }
+    out
+}
+
+/// Client -> server tool invocation; `arguments_json` is a raw JSON
+/// object (empty becomes `{}`).
+pub fn tools_call_request(id: i64, tool_name: str, arguments_json: str) -> str {
+    let params = "{\"name\":${quote_json(tool_name)},\"arguments\":${params_or_empty(arguments_json)}}"
+    request(id, "tools/call", params)
+}
+
+/// Read a tools/call request back: id, tool name, raw arguments.
+pub fn parse_tools_call(raw: str) -> Option<Call> {
+    let msg = parse_message(raw) ?? return .None
+    if msg.method != "tools/call" { return .None }
+    let name = extract_string(msg.params_json, "name") ?? return .None
+    .Some(Call {
+        id: msg.id,
+        name,
+        arguments_json: extract_raw(msg.params_json, "arguments") ?? "{}",
+    })
+}
+
+/// The `result` object of a tools/call response: one text block.
+pub fn tool_text_result(text: str, is_error: bool) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${quote_json(text)}}],\"isError\":${is_error}}"
+}
+
+pub fn tools_call_response(id: i64, text: str, is_error: bool) -> str {
+    success_response(id, tool_text_result(text, is_error))
+}
+
+/// Read a tools/call response: first text block + `isError` flag.
+/// `.None` for error responses and non-tool results.
+pub fn parse_tool_result(raw: str) -> Option<CallResult> {
+    let msg = parse_message(raw) ?? return .None
+    if msg.is_error || msg.result_json.is_empty() { return .None }
+    let content = extract_raw(msg.result_json, "content") ?? return .None
+    let blocks = array_elements(content)
+    let text = if blocks.len() > 0 { extract_string(blocks[0], "text") ?? "" } else { "" }
+    .Some(CallResult {
+        text,
+        is_error: extract_bool(msg.result_json, "isError") ?? false,
+        raw_json: msg.result_json.clone(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Local loopback dispatcher (demo tools: echo, add)
+// ---------------------------------------------------------------------------
+
+/// The two demo tools `handle_message` serves. Copy this shape to
+/// advertise your own tools.
+pub fn demo_tools() -> Vec<Tool> {
+    let tools: Vec<Tool> = []
+    let echo_params: Vec<Param> = []
+    echo_params.push(Param { name: "text", type_name: "string", description: "Text to echo back", required: true })
+    tools.push(Tool {
+        name: "echo",
+        description: "Echo the given text back",
+        input_schema_json: tool_schema(echo_params),
+    })
+    let add_params: Vec<Param> = []
+    add_params.push(Param { name: "a", type_name: "number", description: "First addend", required: true })
+    add_params.push(Param { name: "b", type_name: "number", description: "Second addend", required: true })
+    tools.push(Tool {
+        name: "add",
+        description: "Add two numbers",
+        input_schema_json: tool_schema(add_params),
+    })
+    tools
+}
+
+/// Run one demo tool. `.None` for an unknown tool name; a known tool
+/// with bad arguments returns an `isError` text result, per MCP.
+pub fn run_demo_tool(name: str, arguments_json: str) -> Option<str> {
+    if name == "echo" {
+        let text = extract_string(arguments_json, "text")
+        if text.is_none() {
+            return .Some(tool_text_result("echo: missing string argument \"text\"", true))
+        }
+        return .Some(tool_text_result(text ?? "", false))
+    }
+    if name == "add" {
+        let a = extract_f64(arguments_json, "a")
+        let b = extract_f64(arguments_json, "b")
+        if a.is_none() || b.is_none() {
+            return .Some(tool_text_result("add: numeric arguments \"a\" and \"b\" are required", true))
+        }
+        return .Some(tool_text_result("${(a ?? 0.0) + (b ?? 0.0)}", false))
+    }
+    .None
+}
+
+/// Local loopback server: feed one raw message in, get the raw reply
+/// out (`""` for notifications, which get no reply). Handles
+/// `initialize`, `tools/list`, `tools/call` (demo tools), `ping`;
+/// anything else is a JSON-RPC error response. This is the handler
+/// shape to copy — swap `run_demo_tool` for your own dispatch.
+pub fn handle_message(raw: str) -> str {
+    let parsed = parse_message(raw)
+    if parsed.is_none() {
+        return error_response_null_id(PARSE_ERROR, "parse error: not a JSON-RPC 2.0 message")
+    }
+    let msg = parsed ?? Message {
+        id: 0, has_id: false, method: "", params_json: "", result_json: "",
+        error_code: 0, error_message: "", is_error: false,
+    }
+    if msg.kind() == "notification" { return "" }
+    if msg.method == "initialize" {
+        initialize_response(msg.id, "blood_mcp demo", "0.1.0")
+    } else if msg.method == "tools/list" {
+        tools_list_response(msg.id, demo_tools())
+    } else if msg.method == "tools/call" {
+        let call = parse_tools_call(raw)
+        if call.is_none() {
+            error_response(msg.id, INVALID_PARAMS, "tools/call needs params.name")
+        } else {
+            let c = call ?? Call { id: msg.id, name: "", arguments_json: "{}" }
+            let result = run_demo_tool(c.name, c.arguments_json)
+            if result.is_none() {
+                error_response(msg.id, INVALID_PARAMS, "unknown tool: ${c.name}")
+            } else {
+                success_response(msg.id, result ?? "null")
+            }
+        }
+    } else if msg.method == "ping" {
+        success_response(msg.id, "{}")
+    } else {
+        error_response(msg.id, METHOD_NOT_FOUND, "method not found: ${msg.method}")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+priv fn blank_message() -> Message {
+    Message {
+        id: -1, has_id: false, method: "", params_json: "", result_json: "",
+        error_code: 0, error_message: "", is_error: false,
+    }
+}
+
+test "request / notification / response round trip" {
+    let req = request(7, "tools/list", "")
+    assert req == "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/list\",\"params\":{}}"
+    let msg = parse_message(req) ?? blank_message()
+    assert msg.id == 7 && msg.has_id && msg.method == "tools/list"
+    assert msg.kind() == "request"
+    assert msg.params_json == "{}"
+
+    let note = parse_message(initialized_notification()) ?? blank_message()
+    assert note.kind() == "notification"
+    assert !note.has_id
+    assert note.method == "notifications/initialized"
+
+    let ok = parse_message(success_response(7, "{\"tools\":[]}")) ?? blank_message()
+    assert ok.kind() == "response"
+    assert ok.result_json == "{\"tools\":[]}"
+    assert !ok.is_error
+}
+
+test "error responses" {
+    let err = parse_message(error_response(3, METHOD_NOT_FOUND, "method not found: x")) ?? blank_message()
+    assert err.kind() == "error"
+    assert err.is_error && err.error_code == -32601
+    assert err.error_message == "method not found: x"
+    assert error_response_null_id(PARSE_ERROR, "parse error").contains("\"id\":null")
+    assert parse_message("not json at all").is_none()
+    assert parse_message("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}").is_none()
+}
+
+test "string escaping round trip" {
+    let tricky = "quote \" backslash \\ newline\n tab\t 中文"
+    let wire = tools_call_request(1, "echo", "{\"text\":${quote_json(tricky)}}")
+    let call = parse_tools_call(wire) ?? Call { id: -1, name: "", arguments_json: "" }
+    assert call.name == "echo"
+    assert (extract_string(call.arguments_json, "text") ?? "") == tricky
+    // \u escapes in incoming JSON decode, including surrogate pairs.
+    let incoming = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\",\"arguments\":{\"text\":\"\\u4f60\\u597d \\ud83d\\ude00\"}}}"
+    let parsed = parse_tools_call(incoming) ?? call
+    assert (extract_string(parsed.arguments_json, "text") ?? "") == "你好 😀"
+}
+
+test "initialize handshake" {
+    let req = initialize_request(1, "demo-client", "0.1.0")
+    let msg = parse_message(req) ?? blank_message()
+    assert msg.method == "initialize"
+    assert (extract_string(msg.params_json, "protocolVersion") ?? "") == PROTOCOL_VERSION
+    let reply = handle_message(req)
+    let res = parse_message(reply) ?? blank_message()
+    assert res.id == 1 && res.kind() == "response"
+    assert (extract_string(res.result_json, "protocolVersion") ?? "") == PROTOCOL_VERSION
+    let server = extract_raw(res.result_json, "serverInfo") ?? ""
+    assert (extract_string(server, "name") ?? "") == "blood_mcp demo"
+}
+
+test "tools/list encode and decode" {
+    let reply = handle_message(tools_list_request(2))
+    let tools = parse_tools_list(reply)
+    assert tools.len() == 2
+    assert tools[0].name == "echo"
+    assert tools[1].name == "add"
+    assert tools[0].description.contains("Echo")
+    assert tools[0].input_schema_json.contains("\"required\":[\"text\"]")
+    assert tools[1].input_schema_json.contains("\"a\":{\"type\":\"number\"")
+}
+
+test "loopback tools/call: echo and add" {
+    let echo_reply = handle_message(tools_call_request(3, "echo", "{\"text\":\"hello mcp\"}"))
+    let echo = parse_tool_result(echo_reply) ?? CallResult { text: "", is_error: true, raw_json: "" }
+    assert echo.text == "hello mcp"
+    assert !echo.is_error
+
+    let add_reply = handle_message(tools_call_request(4, "add", "{\"a\":2,\"b\":3.5}"))
+    let sum = parse_tool_result(add_reply) ?? echo
+    assert sum.text == "5.5"
+    assert !sum.is_error
+}
+
+test "loopback errors: unknown tool, bad args, unknown method, garbage" {
+    let unknown = parse_message(handle_message(tools_call_request(5, "nope", "{}"))) ?? blank_message()
+    assert unknown.is_error && unknown.error_code == INVALID_PARAMS
+    assert unknown.error_message.contains("nope")
+
+    let bad_args = parse_tool_result(handle_message(tools_call_request(6, "echo", "{}")))
+        ?? CallResult { text: "", is_error: false, raw_json: "" }
+    assert bad_args.is_error
+    assert bad_args.text.contains("text")
+
+    let no_method = parse_message(handle_message(request(7, "resources/list", ""))) ?? unknown
+    assert no_method.is_error && no_method.error_code == METHOD_NOT_FOUND
+
+    let garbage = parse_message(handle_message("{oops")) ?? unknown
+    assert garbage.is_error && garbage.error_code == PARSE_ERROR
+    assert !garbage.has_id
+
+    assert handle_message(initialized_notification()) == ""
+    let pong = parse_message(handle_message(request(8, "ping", ""))) ?? unknown
+    assert pong.kind() == "response" && pong.result_json == "{}"
+}
