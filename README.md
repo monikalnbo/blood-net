@@ -26,6 +26,19 @@ Pick the package build that matches your Blood toolchain:
 | 0.0.21 | [v0.1.0-blood0.0.21](https://github.com/monikalnbo/blood-net/releases/tag/v0.1.0-blood0.0.21) | ✅ tested ([CI](https://github.com/monikalnbo/blood-net/actions)) |
 | 0.0.22 | [v0.1.0-blood0.0.22](https://github.com/monikalnbo/blood-net/releases/tag/v0.1.0-blood0.0.22) | ✅ tested ([CI](https://github.com/monikalnbo/blood-net/actions)) |
 
+## Quick verification & boundary contract
+
+| Item | Value |
+|---|---|
+| **Entry point** | [`http.blood`](https://github.com/monikalnbo/blood-net/blob/main/http.blood) (plus [`llm.blood`](https://github.com/monikalnbo/blood-net/blob/main/llm.blood), [`mcp.blood`](https://github.com/monikalnbo/blood-net/blob/main/mcp.blood)) |
+| **Verified compiler** | Blood `0.0.21`, `0.0.22` (`0.0.23` + `latest` canary configured in CI) |
+| **One-command check** | `blood check && blood test` |
+| **Negative fixtures** | `parse rejects garbage` (missing blank line / header without colon) in `http.blood`; API error body decoding (`parse_error`) in `llm.blood`; JSON-RPC parse/invalid-params/unknown-tool errors in `mcp.blood` |
+
+**Blood vs. Host boundary:**
+- **Blood owns:** offline HTTP/1.1 head parsing/serialization, OpenAI-compatible request/SSE parsing, and JSON-RPC 2.0 / MCP message codecs.
+- **Host MUST own:** TLS, `Authorization` / API keys, timeouts, keep-alive/chunked framing, complete `Content-Length` body reads across TCP splits, rate limits, and replay protection. Note: `llm.blood` and `mcp.blood` currently use string-level key lookup — do not feed untrusted nested JSON without switching to a full parser (`blood_kit.json` or `std.json`).
+
 
 ## Install
 

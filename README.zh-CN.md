@@ -20,6 +20,19 @@ Blood 是一门 AI agent 写代码用的语言，绝大部分 Blood 代码由 AI
 | 0.0.21 | [v0.1.0-blood0.0.21](https://github.com/monikalnbo/blood-net/releases/tag/v0.1.0-blood0.0.21) | ✅ 已实测（[CI](https://github.com/monikalnbo/blood-net/actions)） |
 | 0.0.22 | [v0.1.0-blood0.0.22](https://github.com/monikalnbo/blood-net/releases/tag/v0.1.0-blood0.0.22) | ✅ 已实测（[CI](https://github.com/monikalnbo/blood-net/actions)） |
 
+## 快速验证与宿主边界
+
+| 项目 | 说明 |
+|---|---|
+| **核心入口（Entry point）** | [`http.blood`](https://github.com/monikalnbo/blood-net/blob/main/http.blood)（其余模块：[`llm.blood`](https://github.com/monikalnbo/blood-net/blob/main/llm.blood)、[`mcp.blood`](https://github.com/monikalnbo/blood-net/blob/main/mcp.blood)） |
+| **已测编译器版本** | Blood `0.0.21`、`0.0.22`（CI 已接入 `0.0.23` 与每日 `latest` canary） |
+| **一条命令验证** | `blood check && blood test` |
+| **负例测试（Negative fixtures）** | `http.blood`：`parse rejects garbage`（缺空行/缺冒号请求头）；`llm.blood`：API 错误体解析（`parse_error`）；`mcp.blood`：JSON-RPC 解析失败/非法参数/未知工具错误 |
+
+**Blood 与宿主边界：**
+- **Blood 侧负责：** 离线 HTTP/1.1 报文头解析与序列化、OpenAI 兼容请求/SSE 解析、JSON-RPC 2.0 / MCP 消息编解码。
+- **宿主侧必须负责：** TLS、`Authorization`/API Key 管理、超时控制、keep-alive/chunked 传输、跨 TCP 分包的完整 `Content-Length` 请求体读取、限流与防重放。注意：`llm.blood` / `mcp.blood` 当前仍为字符串级键值查找，处理不可信嵌套 JSON 前应切到完整解析器（如 `blood_kit.json` 或 `std.json`）。
+
 
 ## 安装
 
