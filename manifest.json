@@ -2,7 +2,10 @@
   "name": "blood_net",
   "version": "0.1.0",
   "license": "APACHENC-1.0",
-  "blood_version_tested": "0.0.21, 0.0.22",
+  "blood_version_tested": [
+    "0.0.21",
+    "0.0.22"
+  ],
   "modules": {
     "http": {
       "namespace": "blood_net.http",
@@ -113,5 +116,6 @@
         "pub fn parse_stream(text: str) -> StreamResult"
       ]
     }
-  }
+  },
+  "blood_version_min": "0.0.21"
 }
