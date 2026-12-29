@@ -14,7 +14,7 @@ state, and inline tests as the specification (`blood test` verifies
 every module). One big package on purpose — an agent does not care how
 large a package is, only whether the function it needs works.
 
-**Minimum Blood version: 0.0.21.** Tested on Blood 0.0.21, 0.0.22, 0.0.23, 0.0.24 and 0.0.25 (CI matrix: latest + previous) (pre-alpha). Zero dependencies beyond `std`.
+**Minimum Blood version: 0.0.21.** Tested on Blood 0.0.21, 0.0.22, 0.0.23, 0.0.24, 0.0.25 and 0.0.26 (CI matrix: latest + previous) (pre-alpha). Zero dependencies beyond `std`.
 
 ## Blood version compatibility
 
@@ -28,13 +28,14 @@ Pick the package build that matches your Blood toolchain:
 | 0.0.23 | [v0.1.0-blood0.0.23](https://github.com/monikalnbo/blood-net/releases/tag/v0.1.0-blood0.0.23) | ✅ tested ([CI](https://github.com/monikalnbo/blood-net/actions)) |
 | 0.0.24 | [v0.1.0-blood0.0.24](https://github.com/monikalnbo/blood-net/releases/tag/v0.1.0-blood0.0.24) | ✅ tested ([CI](https://github.com/monikalnbo/blood-net/actions)) |
 | 0.0.25 | [v0.1.0-blood0.0.25](https://github.com/monikalnbo/blood-net/releases/tag/v0.1.0-blood0.0.25) | ✅ tested ([CI](https://github.com/monikalnbo/blood-net/actions)) |
+| 0.0.26 | [v0.1.0-blood0.0.26](https://github.com/monikalnbo/blood-net/releases/tag/v0.1.0-blood0.0.26) | ✅ tested ([CI](https://github.com/monikalnbo/blood-net/actions)) |
 
 ## Quick verification & boundary contract
 
 | Item | Value |
 |---|---|
 | **Entry point** | [`http.blood`](https://github.com/monikalnbo/blood-net/blob/main/http.blood) (plus [`llm.blood`](https://github.com/monikalnbo/blood-net/blob/main/llm.blood), [`mcp.blood`](https://github.com/monikalnbo/blood-net/blob/main/mcp.blood)) |
-| **Verified compiler** | Blood `0.0.21`, `0.0.22`, `0.0.23`, `0.0.24`, `0.0.25` (+ `latest` canary in CI) |
+| **Verified compiler** | Blood `0.0.21`, `0.0.22`, `0.0.23`, `0.0.24`, `0.0.25`, `0.0.26` (+ `latest` canary in CI) |
 | **One-command check** | `blood check && blood test` |
 | **Negative fixtures** | `parse rejects garbage` (missing blank line / header without colon) in `http.blood`; API error body decoding (`parse_error`) in `llm.blood`; JSON-RPC parse/invalid-params/unknown-tool errors in `mcp.blood` |
 
@@ -99,7 +100,7 @@ do not post payment details in PRs or issues.
 
 ## Limitations & compatibility
 
-- Blood is pre-alpha (tested 0.0.21 / 0.0.22 / 0.0.23 / 0.0.24 / 0.0.25): no back-compat before 1.0, APIs may need
+- Blood is pre-alpha (tested 0.0.21 / 0.0.22 / 0.0.23 / 0.0.24 / 0.0.25 / 0.0.26): no back-compat before 1.0, APIs may need
   adjustment per Blood release. Only core language + `std` services are
   used, to stay portable.
 - Blood ships official packages (`pkg/math`, `pkg/http`, `pkg/ui`, …)
